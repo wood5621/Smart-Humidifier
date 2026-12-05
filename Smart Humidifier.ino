@@ -5,6 +5,13 @@
 #include <DHT.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
+// bare metal
+#include "sam.h"
+#include <stdint.h>
+
+// --- MAX VALUE % 20kHz PWN PERIOD ---
+#define FAN_PWM_MAX 255u
+#define FAN_PWM_PERIOD 2399u
 
 // --- OLED SCREEN SETUP ---
 #define SCREEN_WIDTH 128
@@ -66,6 +73,86 @@ bool lowWaterAlert = false;    // Will be driven by HC-SR04 tomorrow
 unsigned long lastSensorUpdate = 0;
 const unsigned long sensorInterval = 1000;
 
+// --- PWM SETUP ---
+
+void fan_pwm_init(void)
+{
+    // 1. Enable the PORT peripheral clock
+    PM->APBBMASK.reg |= PM_APBBMASK_PORT;
+
+    // 2. Enable the TCC0 peripheral bus clock
+    PM->APBCMASK.reg |= PM_APBCMASK_TCC0;
+
+    // 3. Connect GCLK0 to TCC0/TCC1
+    // Assumes GCLK0 is already running at 48 MHz.
+    GCLK->CLKCTRL.reg =
+        GCLK_CLKCTRL_ID_TCC0_TCC1 |
+        GCLK_CLKCTRL_GEN_GCLK0 |
+        GCLK_CLKCTRL_CLKEN;
+
+    while (GCLK->STATUS.bit.SYNCBUSY);
+
+    // 4. Configure PA05 as TCC0/WO[1]
+    PORT->Group[0].DIRSET.reg = (1u << 5);
+
+    PORT->Group[0].PMUX[2].reg =
+        (PORT->Group[0].PMUX[2].reg & 0x0Fu) | (0x4u << 4);
+
+    PORT->Group[0].PINCFG[5].bit.PMUXEN = 1;
+
+    // 5. Reset TCC0
+    TCC0->CTRLA.reg = TCC_CTRLA_SWRST;
+
+    while (TCC0->SYNCBUSY.bit.SWRST);
+
+    // 6. Configure Normal PWM mode
+    TCC0->WAVE.reg = TCC_WAVE_WAVEGEN_NPWM;
+
+    while (TCC0->SYNCBUSY.bit.WAVE);
+
+    // 7. Set PWM period
+    TCC0->PER.reg = FAN_PWM_PERIOD;
+
+    while (TCC0->SYNCBUSY.bit.PER);
+
+    // 8. Initial duty cycle = 0%
+    TCC0->CC[1].reg = 0;
+
+    while (TCC0->SYNCBUSY.reg & TCC_SYNCBUSY_CC1);
+
+    // 9. Enable TCC0, prescaler = DIV1
+    TCC0->CTRLA.reg =
+        TCC_CTRLA_PRESCALER_DIV1 |
+        TCC_CTRLA_ENABLE;
+
+    while (TCC0->SYNCBUSY.bit.ENABLE);
+}
+
+// --- SET PWN ---
+
+void fan_pwm_set(uint8_t pwm)
+{
+    uint32_t compare;
+
+    if (pwm == 0)
+    {
+        compare = 0;
+    }
+    else if (pwm == 255)
+    {
+        compare = FAN_PWM_PERIOD + 1u;
+    }
+    else
+    {
+        compare =
+            ((uint32_t)pwm * (FAN_PWM_PERIOD + 1u)) / 255u;
+    }
+
+    TCC0->CC[1].reg = compare;
+
+    while (TCC0->SYNCBUSY.reg & TCC_SYNCBUSY_CC1);
+}
+
 void setup() {
   Serial.begin(9600);
   dht.begin();
@@ -82,7 +169,7 @@ void setup() {
 
   pinMode(buttonPin, INPUT_PULLUP);
   pinMode(passiveBuzzer, OUTPUT);
-  pinMode(fanPin, OUTPUT);
+  fan_pwm_init(); // formerly "pinMode(fanPin, OUTPUT);"
 
   pinMode(greenLedPin, OUTPUT);
   pinMode(redLedPin, OUTPUT);
@@ -147,7 +234,7 @@ void loop() {
 
     if (isStandby) {
       currentFanPWM = 0;
-      analogWrite(fanPin, 0);
+      fan_pwm_set(0);
       knobPendingChirp = false;
 
       // Turn off all status LEDs in Standby
@@ -235,7 +322,7 @@ void loop() {
       currentFanPWM = map(lastTargetHumidity - currentHumidity, 0, 40, 100, 255);
       currentFanPWM = constrain(currentFanPWM, 0, 255);
     }
-    analogWrite(fanPin, currentFanPWM);
+    fan_pwm_set(currentFanPWM); //formerly "analogWrite(fanPin, currentFanPWM);"
 
     // Update Status LEDs
     bool fanRunning = (currentFanPWM > 0);
@@ -245,6 +332,11 @@ void loop() {
     renderOLED();
   }
 }
+
+//--- SET FAN PWN ---
+
+
+
 
 void renderOLED() {
   display.clearDisplay();
